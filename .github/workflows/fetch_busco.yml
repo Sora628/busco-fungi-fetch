@@ -1,0 +1,45 @@
+name: Fetch BUSCO fungi_odb12
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download fungi_odb12 from BUSCO data server
+        run: |
+          set -euo pipefail
+          BASE=https://busco-data.ezlab.org/v5/data
+          echo "=== file_versions.tsv ==="
+          curl -fsSL --retry 3 --connect-timeout 30 "$BASE/file_versions.tsv" -o file_versions.tsv
+          head -20 file_versions.tsv
+          echo "=== locate fungi_odb12 ==="
+          FILE=$(grep -oE '[A-Za-z0-9_.-]*fungi_odb12[A-Za-z0-9_.-]*\.tar\.gz' file_versions.tsv | sort -u | tail -1)
+          if [ -z "$FILE" ]; then
+            echo "NOT FOUND in file_versions.tsv, trying directory listing"
+            curl -fsSL --retry 3 "$BASE/lineages/" -o listing.html
+            FILE=$(grep -oE '[A-Za-z0-9_.-]*fungi_odb12[A-Za-z0-9_.-]*\.tar\.gz' listing.html | sort -u | tail -1)
+          fi
+          if [ -z "$FILE" ]; then
+            echo "ERROR: cannot find fungi_odb12 archive" >&2
+            exit 1
+          fi
+          echo "FOUND: $FILE"
+          curl -fsSL --retry 3 --connect-timeout 60 "$BASE/lineages/$FILE" -o dataset.tar.gz
+          ls -lh dataset.tar.gz
+          mkdir -p unpacked
+          tar -xzf dataset.tar.gz -C unpacked
+          DIR=$(find unpacked -maxdepth 1 -mindepth 1 -type d | head -1)
+          echo "DIR: $DIR"
+          mv "$DIR" fungi_odb12
+          tar -czf fungi_odb12.tar.gz fungi_odb12
+          ls -lh fungi_odb12.tar.gz
+      - name: Publish as release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v1 --title "BUSCO fungi_odb12" --notes "Offline dataset for qc_v20" fungi_odb12.tar.gz
