@@ -9,19 +9,19 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     steps:
       - name: Download fungi_odb12 from BUSCO data server
         run: |
           set -euo pipefail
           BASE=https://busco-data.ezlab.org/v5/data
           echo "=== file_versions.tsv ==="
-          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 60 --max-time 300 "$BASE/file_versions.tsv" -o file_versions.tsv
+          curl -fsSL --retry 8 --retry-all-errors --retry-delay 5 --connect-timeout 60 --max-time 300 "$BASE/file_versions.tsv" -o file_versions.tsv
           grep -i 'fungi_odb12' file_versions.tsv || true
-          echo "=== locate fungi_odb12 ==="
           FILE=$(grep -oE '[A-Za-z0-9_.-]*fungi_odb12[A-Za-z0-9_.-]*\.tar\.gz' file_versions.tsv | sort -u | tail -1)
           if [ -z "$FILE" ]; then
             echo "NOT FOUND in file_versions.tsv, trying directory listing"
-            curl -fsSL --retry 3 "$BASE/lineages/" -o listing.html
+            curl -fsSL --retry 5 --connect-timeout 60 "$BASE/lineages/" -o listing.html
             FILE=$(grep -oE '[A-Za-z0-9_.-]*fungi_odb12[A-Za-z0-9_.-]*\.tar\.gz' listing.html | sort -u | tail -1)
           fi
           if [ -z "$FILE" ]; then
@@ -29,22 +29,62 @@ jobs:
             exit 1
           fi
           echo "FOUND: $FILE"
+          URL="$BASE/lineages/$FILE"
           echo "=== HEAD check ==="
-          curl -sIL --connect-timeout 60 --max-time 120 "$BASE/lineages/$FILE" | grep -iE '^HTTP|^location|^content-length' || true
-          echo "=== download dataset (long timeout + retries) ==="
+          curl -sIL --connect-timeout 60 --max-time 120 "$URL" | grep -iE '^HTTP|^location|^content-length|^accept-ranges' || true
+
+          echo "=== try HTTP/1.1 + IPv4 + retries ==="
           OK=0
-          for HOST in "$BASE/lineages/$FILE" "https://busco-data2.ezlab.org/v5/data/lineages/$FILE"; do
-            echo "TRY: $HOST"
-            if curl -fSL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 90 --max-time 1200 "$HOST" -o dataset.tar.gz; then
-              ls -lh dataset.tar.gz
-              if tar -tzf dataset.tar.gz >/dev/null 2>&1; then OK=1; break; fi
-            fi
-            echo "FAILED: $HOST" >&2
-          done
+          if curl -4 --http1.1 -fSL --retry 10 --retry-all-errors --retry-delay 5 \
+              --connect-timeout 60 --max-time 1500 "$URL" -o dataset.tar.gz; then
+            if tar -tzf dataset.tar.gz >/dev/null 2>&1; then OK=1; echo "STRATEGY=direct"; fi
+          fi
+
           if [ "$OK" != "1" ]; then
-            echo "ERROR: dataset download failed from all hosts" >&2
+            echo "=== try wget -c resume ==="
+            wget -4 -c -t 20 --timeout=60 --waitretry=5 --tries=20 -O dataset.tar.gz "$URL" || true
+            if [ -s dataset.tar.gz ] && tar -tzf dataset.tar.gz >/dev/null 2>&1; then OK=1; echo "STRATEGY=wget"; fi
+          fi
+
+          if [ "$OK" != "1" ]; then
+            echo "=== try byte-range chunked download ==="
+            SIZE=$(curl -sIL --connect-timeout 60 --max-time 120 "$URL" | grep -i '^content-length:' | tail -1 | tr -d '\r' | awk '{print $2}')
+            echo "SIZE=$SIZE"
+            if [[ "$SIZE" =~ ^[0-9]+$ ]] && [ "$SIZE" -gt 1000000 ]; then
+              CHUNK=2097152
+              : > dataset.tar.gz
+              START=0
+              FAIL=0
+              while [ "$START" -lt "$SIZE" ]; do
+                END=$((START + CHUNK - 1))
+                if [ "$END" -ge "$SIZE" ]; then END=$((SIZE - 1)); fi
+                PART=$(mktemp)
+                if curl -4 --http1.1 -fsSL --retry 8 --retry-all-errors --retry-delay 3 \
+                    --connect-timeout 60 --max-time 300 -r "${START}-${END}" "$URL" -o "$PART"; then
+                  PSIZE=$(stat -c%s "$PART")
+                  if [ "$PSIZE" -eq $((END - START + 1)) ]; then
+                    cat "$PART" >> dataset.tar.gz
+                    echo "CHUNK $START-$END ok ($PSIZE)"
+                  else
+                    echo "CHUNK $START-$END short ($PSIZE)"
+                    FAIL=1; break
+                  fi
+                else
+                  echo "CHUNK $START-$END failed"
+                  FAIL=1; break
+                fi
+                rm -f "$PART"
+                START=$((END + 1))
+              done
+              if [ "$FAIL" = "0" ] && tar -tzf dataset.tar.gz >/dev/null 2>&1; then OK=1; echo "STRATEGY=range"; fi
+            fi
+          fi
+
+          if [ "$OK" != "1" ]; then
+            echo "ERROR: dataset download failed from all strategies" >&2
             exit 1
           fi
+          ls -lh dataset.tar.gz
           mkdir -p unpacked
           tar -xzf dataset.tar.gz -C unpacked
           DIR=$(find unpacked -maxdepth 1 -mindepth 1 -type d | head -1)
@@ -56,5 +96,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete v1 --yes || true
-          gh release create v1 --title "BUSCO fungi_odb12" --notes "Offline dataset for qc_v20" fungi_odb12.tar.gz
+          gh release delete v2 --yes || true
+          gh release create v2 --title "BUSCO fungi_odb12" --notes "Offline dataset for qc_v20" fungi_odb12.tar.gz
