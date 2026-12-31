@@ -8,29 +8,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Probe alternate routes
+      - name: Probe final routes
         run: |
-          U="https://busco-data.ezlab.org/v5/data/file_versions.tsv"
-          EU=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$U")
-          echo "=== DNS via Google DoH ==="
-          curl -s --max-time 10 "https://dns.google/resolve?name=busco-data.ezlab.org&type=A" | head -c 500; echo
-          echo "=== direct ==="
-          curl -sSI --max-time 8 "$U" | head -3; echo "rc=$?"
-          for pair in \
-            "allorigins|https://api.allorigins.win/raw?url=$EU" \
-            "codetabs|https://api.codetabs.com/v1/proxy?quest=$U" \
-            "jina|https://r.jina.ai/$U" \
-            "corsproxy|https://corsproxy.io/?url=$EU" \
-            "corsproxy_org|https://corsproxy.org/?$U" \
-            "thingproxy|https://thingproxy.freeboard.io/fetch/$U" \
-            "whateverorigin|https://www.whateverorigin.org/get?url=$EU" \
-            "zenodo|https://zenodo.org/records/18423522" \
-            "figshare|https://api.figshare.com/v2/articles/19616016" \
-            "huggingface|https://huggingface.co/api/datasets?search=busco" \
-            "ghcr|https://ghcr.io/v2/" ;
-          do
-            NAME="${pair%%|*}"; URL="${pair#*|}"
-            echo "--- $NAME"
-            curl -sS --max-time 12 "$URL" 2>&1 | head -c 220
-            echo
+          echo "=== IPv6 DNS ==="
+          curl -s --max-time 10 "https://dns.google/resolve?name=busco-data.ezlab.org&type=AAAA" | head -c 400; echo
+          echo "=== HTTP plain ==="
+          curl -sSI --max-time 12 "http://busco-data.ezlab.org/v5/data/file_versions.tsv" | head -5; echo "rc=$?"
+          echo "=== HTTPS by IP ==="
+          curl -skSI --max-time 12 --resolve busco-data.ezlab.org:443:129.194.190.40 "https://busco-data.ezlab.org/v5/data/file_versions.tsv" | head -5; echo "rc=$?"
+          echo "=== HuggingFace datasets ==="
+          for q in fungi_odb12 fungi_odb10 busco; do
+            echo "-- HF $q"
+            curl -s --max-time 12 "https://huggingface.co/api/datasets?search=$q&limit=10" | python3 -c "import sys,json;d=json.load(sys.stdin);print([x['id'] for x in d])" 2>&1 | head -c 400; echo
+          done
+          echo "=== HuggingFace models (busco) ==="
+          curl -s --max-time 12 "https://huggingface.co/api/models?search=busco&limit=10" | python3 -c "import sys,json;d=json.load(sys.stdin);print([x['id'] for x in d])" 2>&1 | head -c 400; echo
+          echo "=== figshare search ==="
+          for q in "fungi_odb12" "fungi_odb10" "BUSCO%20lineage"; do
+            echo "-- FIGSHARE $q"
+            curl -s --max-time 12 "https://api.figshare.com/v2/articles/search?search_for=$q&page_size=5" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('total_hits'),[x['title'][:70] for x in d.get('data',[])])" 2>&1 | head -c 400; echo
           done
